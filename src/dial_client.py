@@ -13,7 +13,7 @@ from .models import IncidentReport
 
 logger = logging.getLogger("spikealert.dial_client")
 
-_DIAL_BASE = "https://api.getdial.ai"
+_DIAL_BASE = "https://getdial.ai"
 
 
 async def send_confirmation_sms(to: str, incident_id: str) -> None:

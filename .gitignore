@@ -14,3 +14,7 @@ env/
 .idea/
 .vscode/
 fixtures/
+.vercel
+node_modules/
+remotion-demo/out/
+spikealert.db

@@ -42,6 +42,8 @@ class IncidentReport(BaseModel):
     raw_transcript: str = ""
     language: str | None = None
     extraction_confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    latitude: float | None = None
+    longitude: float | None = None
 
     @field_validator("timestamp")
     @classmethod

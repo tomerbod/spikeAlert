@@ -14,7 +14,7 @@ from typing import AsyncGenerator
 
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    load_dotenv(override=True)
 except ImportError:
     pass
 
@@ -30,6 +30,7 @@ from .database import (
     get_incidents,
     get_pending_calls,
     init_db,
+    insert_incident,
     mark_call_done,
     upsert_call_lifecycle,
     upsert_incident_by_location,
@@ -38,6 +39,7 @@ from .dial_client import call_commander_alert, send_confirmation_sms
 from .extractor import extract
 from .models import ActivationState, DashboardEvent, IncidentReport
 
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("spikealert")
 
 
@@ -131,8 +133,13 @@ _activation: ActivationState = ActivationState()
 
 async def _process_call(call_id: str, transcript: str | None, caller_phone: str | None) -> None:
     """Extract incident and persist it. Called only after a successful claim."""
+    from .geocoder import geocode
     ts = datetime.now(timezone.utc)
     report = await extract(call_id, transcript, caller_phone, timestamp=ts)
+    if report.location.raw_text.lower() != "unknown":
+        coords = await geocode(report.location.raw_text)
+        if coords:
+            report = report.model_copy(update={"latitude": coords[0], "longitude": coords[1]})
     incident_id, is_new = await upsert_incident_by_location(report)
 
     # Use canonical incident_id for broadcast so deduped updates target the right card.
@@ -175,6 +182,25 @@ async def _try_claim_and_process(call_id: str) -> None:
 # Background tasks
 # ---------------------------------------------------------------------------
 
+async def _backfill_geocoding() -> None:
+    """One-shot on startup: geocode any incident that is missing coordinates."""
+    from .geocoder import geocode
+    from .database import _connect, DB_PATH
+    incidents = await get_incidents(limit=200)
+    for inc in incidents:
+        if inc.latitude is None and inc.location.raw_text.lower() != "unknown":
+            coords = await geocode(inc.location.raw_text)
+            if coords:
+                async with _connect(DB_PATH) as db:
+                    await db.execute(
+                        "UPDATE incidents SET latitude=?, longitude=? WHERE call_id=?",
+                        (coords[0], coords[1], inc.call_id),
+                    )
+                    await db.commit()
+                logger.info("geocoded %s → %.4f, %.4f", inc.call_id[:16], coords[0], coords[1])
+            await asyncio.sleep(1.1)  # Nominatim rate limit: 1 req/sec
+
+
 async def _startup_sweeper() -> None:
     """Every 10s: heal calls that were missed due to restarts or dropped tasks."""
     while True:
@@ -191,12 +217,27 @@ async def _startup_sweeper() -> None:
 # Lifespan
 # ---------------------------------------------------------------------------
 
+async def _auto_seed() -> None:
+    """Seed demo incidents if the database is empty (Vercel cold start or fresh local run)."""
+    from .demo_data import DEMO_INCIDENTS
+    existing = await get_incidents(limit=1)
+    if existing:
+        return
+    logger.info("Empty database — seeding %d demo incidents", len(DEMO_INCIDENTS))
+    for report in DEMO_INCIDENTS:
+        await insert_incident(report)
+    logger.info("Demo seed complete")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    await _auto_seed()
     sweeper = asyncio.create_task(_startup_sweeper())
+    geocoder_task = asyncio.create_task(_backfill_geocoding())
     yield
     sweeper.cancel()
+    geocoder_task.cancel()
     for t in list(_bg_tasks):
         t.cancel()
 
@@ -302,7 +343,7 @@ async def _fetch_and_process(call_id: str) -> None:
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             r = await client.get(
-                f"https://api.getdial.ai/api/v1/calls/{call_id}",
+                f"https://getdial.ai/api/v1/calls/{call_id}",
                 headers={"Authorization": f"Bearer {api_key}"},
             )
             r.raise_for_status()
@@ -356,7 +397,7 @@ def _log_fixture(body: bytes) -> None:
 
 @app.get("/api/incidents")
 async def api_incidents():
-    incidents = await get_incidents(limit=50)
+    incidents = await get_incidents(limit=200)
     return {"incidents": [r.model_dump(mode="json") for r in incidents]}
 
 
@@ -407,7 +448,7 @@ async def sse_stream(request: Request):
 
     async def generate() -> AsyncGenerator[str, None]:
         # Send current state on connect — subscribe first so no events are missed.
-        incidents = await get_incidents(limit=50)
+        incidents = await get_incidents(limit=200)
         # Emit oldest-first so the dashboard's prepend renders newest-at-top.
         for inc in reversed(incidents):
             yield f"data: {json.dumps({'type': 'incident_created', 'data': inc.model_dump(mode='json')})}\n\n"

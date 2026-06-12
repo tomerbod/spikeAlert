@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import datetime, timezone
+
+logger = logging.getLogger("spikealert.extractor")
 
 from openai import AsyncOpenAI
 
@@ -147,15 +150,15 @@ async def extract(
     try:
         data = await _call_openai(transcript, caller_phone, strict=False)
         return _build_report(call_id, data, transcript, caller_phone, timestamp, confidence=0.95)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("extraction attempt 1 failed for %s: %s", call_id, e)
 
     # Retry once with strict temperature-0 prompt.
     try:
         data = await _call_openai(transcript or "", caller_phone, strict=True)
         return _build_report(call_id, data, transcript, caller_phone, timestamp, confidence=0.7)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("extraction attempt 2 failed for %s: %s", call_id, e)
 
     # Graceful fallback — partial incident.
     return IncidentReport(

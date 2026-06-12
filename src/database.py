@@ -10,7 +10,8 @@ import aiosqlite
 
 from .models import IncidentReport, IncidentType, Location, SeverityLevel
 
-DB_PATH = os.environ.get("SPIKEALERT_DB", "spikealert.db")
+_DEFAULT_DB = "/tmp/spikealert.db" if os.path.isdir("/tmp") else "spikealert.db"
+DB_PATH = os.environ.get("SPIKEALERT_DB", _DEFAULT_DB)
 
 _CREATE_INCIDENTS = """
 CREATE TABLE IF NOT EXISTS incidents (
@@ -27,7 +28,9 @@ CREATE TABLE IF NOT EXISTS incidents (
     summary TEXT NOT NULL DEFAULT '',
     raw_transcript TEXT NOT NULL DEFAULT '',
     language TEXT,
-    extraction_confidence REAL NOT NULL DEFAULT 1.0
+    extraction_confidence REAL NOT NULL DEFAULT 1.0,
+    latitude REAL,
+    longitude REAL
 )
 """
 
@@ -57,6 +60,12 @@ async def init_db(db_path: str = DB_PATH) -> None:
     async with _connect(db_path) as db:
         await db.execute(_CREATE_INCIDENTS)
         await db.execute(_CREATE_CALL_LIFECYCLE)
+        # Migrate existing DBs that predate the lat/lng columns.
+        for col, coltype in [("latitude", "REAL"), ("longitude", "REAL")]:
+            try:
+                await db.execute(f"ALTER TABLE incidents ADD COLUMN {col} {coltype}")
+            except Exception:
+                pass  # column already exists
         await db.commit()
 
 
@@ -78,6 +87,8 @@ def _row_to_incident(row: aiosqlite.Row) -> IncidentReport:
         raw_transcript=row["raw_transcript"] or "",
         language=row["language"],
         extraction_confidence=row["extraction_confidence"],
+        latitude=row["latitude"],
+        longitude=row["longitude"],
     )
 
 
@@ -97,6 +108,8 @@ def _incident_params(report: IncidentReport) -> dict:
         "raw_transcript": report.raw_transcript,
         "language": report.language,
         "extraction_confidence": report.extraction_confidence,
+        "latitude": report.latitude,
+        "longitude": report.longitude,
     }
 
 
@@ -107,10 +120,12 @@ async def insert_incident(report: IncidentReport, db_path: str = DB_PATH) -> str
             """INSERT OR REPLACE INTO incidents
                (call_id, timestamp, location_raw, location_street, location_landmark,
                 incident_type, severity, injuries_estimated, immediate_hazards,
-                caller_phone, summary, raw_transcript, language, extraction_confidence)
+                caller_phone, summary, raw_transcript, language, extraction_confidence,
+                latitude, longitude)
                VALUES (:call_id, :timestamp, :location_raw, :location_street, :location_landmark,
                        :incident_type, :severity, :injuries_estimated, :immediate_hazards,
-                       :caller_phone, :summary, :raw_transcript, :language, :extraction_confidence)""",
+                       :caller_phone, :summary, :raw_transcript, :language, :extraction_confidence,
+                       :latitude, :longitude)""",
             params,
         )
         await db.commit()
@@ -166,7 +181,9 @@ async def upsert_incident_by_location(
                      summary = :summary,
                      raw_transcript = :raw_transcript,
                      language = :language,
-                     extraction_confidence = :extraction_confidence
+                     extraction_confidence = :extraction_confidence,
+                     latitude = COALESCE(:latitude, latitude),
+                     longitude = COALESCE(:longitude, longitude)
                    WHERE call_id = :existing_call_id""",
                 {**params, "existing_call_id": existing_call_id},
             )
@@ -178,10 +195,12 @@ async def upsert_incident_by_location(
             """INSERT OR REPLACE INTO incidents
                (call_id, timestamp, location_raw, location_street, location_landmark,
                 incident_type, severity, injuries_estimated, immediate_hazards,
-                caller_phone, summary, raw_transcript, language, extraction_confidence)
+                caller_phone, summary, raw_transcript, language, extraction_confidence,
+                latitude, longitude)
                VALUES (:call_id, :timestamp, :location_raw, :location_street, :location_landmark,
                        :incident_type, :severity, :injuries_estimated, :immediate_hazards,
-                       :caller_phone, :summary, :raw_transcript, :language, :extraction_confidence)""",
+                       :caller_phone, :summary, :raw_transcript, :language, :extraction_confidence,
+                       :latitude, :longitude)""",
             params,
         )
         await db.commit()
